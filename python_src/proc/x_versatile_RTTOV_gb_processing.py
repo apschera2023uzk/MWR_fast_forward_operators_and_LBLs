@@ -20,6 +20,7 @@ import shutil
 from datetime import datetime
 import subprocess
 import sys
+import re
 sys.path.append('/home/aki/pyrtlib')
 from pyrtlib.climatology import AtmosphericProfiles as atmp
 from pyrtlib.tb_spectrum import TbCloudRTE
@@ -70,7 +71,20 @@ def parse_arguments():
         default=os.path.expanduser(outpath+outfile),
         help="Where to save summarized NetCDF of Inputs and Output TBs"
     )     
-    return parser.parse_args()
+    parser.add_argument(
+        "--sky",
+        choices=["cloudy", "clear"],
+        default="cloudy",
+        help="cloudy: use Level_Liquid; clear: liquid water set to 0 (clear sky)"
+    )
+    args = parser.parse_args()
+
+    # add suffix _cloudy / _clear to the output file (only once)
+    root, ext = os.path.splitext(args.output)
+    suffix = f"_{args.sky}"
+    if not root.endswith(suffix):
+        args.output = root + suffix + ext
+    return args
 
 ##############################################################################
 # RTTOV-gb:
@@ -78,7 +92,7 @@ def parse_arguments():
 
 def write1profile2str(t_array, ppmv_array,length_value,\
         p_array, liquid_array, height_in_km=0., deg_lat=50.,\
-        zenith_angle=0., clear_sky_bool=True):
+        zenith_angle=0., clear_sky_bool=False):
     string = ""
     
     if clear_sky_bool:
@@ -136,7 +150,19 @@ def create_RTTOV_gb_in_profiles(ds, args, batch):
                          ds["Level_Liquid"].values[:,i],\
                          height_in_km=ds["Surface_Altitude"].values[i],\
                          deg_lat=ds["Latitude"].values[i],\
+                         zenith_angle=90.-elevation,\
+                         clear_sky_bool=(args.sky == "clear"))
+                '''
+                profile1 = write1profile2str(\
+                         ds["Level_Temperature"].values[:,i],\
+                         ds["Level_ppmvs"].values[:,i],\
+                         len(ds["Level_ppmvs"].values[:,i]),\
+                         ds["Level_Pressure"].values[:,i],\
+                         ds["Level_Liquid"].values[:,i],\
+                         height_in_km=ds["Surface_Altitude"].values[i],\
+                         deg_lat=ds["Latitude"].values[i],\
                          zenith_angle=90.-elevation)
+                '''
                 profiles+=profile1
                 valid_indices.append((i,k))
                               
@@ -188,7 +214,119 @@ def run_rttov_gb(outfile, valid_indices, args,nlevels = n_levels):
     
 ##############################################################################
 
-def get_rttov_outputs(valid_indices, rttovgb_outfile=\
+# ── regular expressions for the RTTOV-gb text output ──────────────────────────
+_RE_PROFILE = re.compile(r"^\s*Profile\s+(\d+)\b")              # "Profile     12"
+_RE_CHANNEL = re.compile(r"^\s*Channel\s+(\d+)\s*$")            # "Channel        3" (Jacobian block)
+_RE_FLOAT   = re.compile(r"[-+]?\d*\.\d+(?:[EeDd][-+]?\d+)?")   # 0.123, -1.2E-03, also glued numbers
+_RE_DEC     = re.compile(r"\d\.\d+")                            # positive decimals (transmittances)
+
+
+def _floats(line):
+    """All decimal numbers of a line (integers such as level numbers are ignored)."""
+    return [float(x.replace("D", "E").replace("d", "e")) for x in _RE_FLOAT.findall(line)]
+
+
+def get_rttov_outputs(valid_indices, rttovgb_outfile=
+        "/home/aki/RTTOV-gb/rttov_test/test_example_k.1/output_example_k.dat.gfortran-openmp",
+        batch_size=batch_size, n_levels=n_levels, n_elev=10, batch_start=None, n_chan=14):
+    """
+    Read TBs, surface-to-space transmittances, level transmittances and Jacobians
+    from the RTTOV-gb text output.
+
+    valid_indices : list of (time index, elevation index), one entry per RTTOV profile (same order)
+    batch_start   : first time index of this batch (None: time index % batch_size, as before)
+    Returns tbs, trans (batch, chan, ele), trans_by_lev (batch, lev, chan, ele),
+            jacs_by_lev (batch, lev, chan, ele, 4: p, T, ppmv, liq)
+    """
+    print("Reading in RTTOV-gb output from: ", rttovgb_outfile)
+    tbs          = np.full((batch_size, n_chan, n_elev), np.nan)
+    trans        = np.full((batch_size, n_chan, n_elev), np.nan)
+    trans_by_lev = np.full((batch_size, n_levels, n_chan, n_elev), np.nan)
+    jacs_by_lev  = np.full((batch_size, n_levels, n_chan, n_elev, 4), np.nan)
+
+    t = e = ch = None            # current time index (within batch), elevation index, Jacobian channel
+    mode, buf = None, []         # mode: "tb", "trans", "levtrans", "jac"
+    rows10, rows4, jrows = [], [], []
+
+    def flush_levtrans():
+        """Write collected level transmittances (10-channel and 4-channel rows) of the current profile."""
+        if t is None:
+            return
+        n10, n4 = min(len(rows10), n_levels), min(len(rows4), n_levels)
+        if n10:
+            trans_by_lev[t, :n10, :10, e] = np.array(rows10[:n10])
+        if n4:
+            trans_by_lev[t, :n4, 10:, e] = np.array(rows4[:n4])
+
+    def flush_jac():
+        if t is not None and ch is not None and jrows:
+            n = min(len(jrows), n_levels)
+            jacs_by_lev[t, :n, ch, e, :] = np.array(jrows[:n])
+
+    with open(rttovgb_outfile, "r") as f:
+        for line in f:
+            # ── new profile ──────────────────────────────────────────────────
+            m = _RE_PROFILE.match(line)
+            if m:
+                flush_levtrans(); flush_jac()
+                rows10, rows4, jrows, mode = [], [], [], None
+                p = int(m.group(1)) - 1
+                if p >= len(valid_indices):
+                    print(f"  WARNING: profile {p + 1} in output, but only {len(valid_indices)} profiles sent")
+                    t = None
+                    continue
+                t_abs, e = valid_indices[p]
+                t = t_abs - batch_start if batch_start is not None else t_abs % batch_size
+                continue
+            if t is None:
+                continue
+
+            # ── section headers ──────────────────────────────────────────────
+            if "CALCULATED BRIGHTNESS TEMPERATURES" in line:
+                mode, buf = "tb", []
+                continue
+            if "CALCULATED SURFACE TO SPACE TRANSMITTANCE" in line:
+                mode, buf = "trans", []
+                continue
+            if "Level to surface transmittances" in line:
+                mode = "levtrans"
+                continue
+            mc = _RE_CHANNEL.match(line)
+            if mc:
+                flush_jac()
+                mode, ch, jrows = "jac", int(mc.group(1)) - 1, []
+                continue
+
+            # ── section contents ─────────────────────────────────────────────
+            if mode in ("tb", "trans"):
+                buf += _floats(line)
+                if len(buf) >= n_chan:
+                    (tbs if mode == "tb" else trans)[t, :, e] = buf[:n_chan]
+                    mode = None
+            elif mode == "levtrans":
+                vals = [float(v) for v in _RE_DEC.findall(line)]
+                if len(vals) == 10:
+                    rows10.append(vals)
+                elif len(vals) == 4:
+                    rows4.append(vals)
+                elif vals:
+                    print(f"  WARNING level transmittance (time {t}, ele {e}): {len(vals)} values: {line.strip()!r}")
+                if len(rows10) >= n_levels and len(rows4) >= n_levels:
+                    mode = None
+            elif mode == "jac":
+                vals = _floats(line)
+                if len(vals) >= 4:
+                    jrows.append(vals[-4:])                    # p, T, ppmv, liq (level number dropped)
+                    if len(jrows) >= n_levels:
+                        flush_jac(); jrows, mode = [], None
+                elif jrows:                                    # block ended early
+                    flush_jac(); jrows, mode = [], None
+
+    flush_levtrans(); flush_jac()
+    print("Finished reading RTTOV-gb output from: ", rttovgb_outfile)
+    return tbs, trans, trans_by_lev, jacs_by_lev
+'''
+def get_rttov_outputs_old(valid_indices, rttovgb_outfile=\
         "/home/aki/RTTOV-gb/rttov_test/test_example_k.1/output_example_k.dat.gfortran-openmp",\
                    batch_size=batch_size,n_levels=n_levels, n_elev =10):
     print("Reading in RTTOV-gb output from: ", rttovgb_outfile)
@@ -220,17 +358,17 @@ def get_rttov_outputs(valid_indices, rttovgb_outfile=\
         if "Profile      " in line:
             prof_idx=int(line.split(" ")[-1])-1
             ################################### 
-            print("***************************")
-            print("line_idx: ", i)
-            print("batch_size:", batch_size)
-            print("prof_idx: ", prof_idx)
+            #print("***************************")
+            #print("line_idx: ", i)
+            #print("batch_size:", batch_size)
+            #print("prof_idx: ", prof_idx)
 
             # bie profile Idex = 247 ist valid_indices zu klein...
 
             rs_time_idx, ele_idx = valid_indices[prof_idx] 
-            print("rs_time_idx: ",rs_time_idx, "ele_idx:",ele_idx )
+            #print("rs_time_idx: ",rs_time_idx, "ele_idx:",ele_idx )
             rs_time_idx = rs_time_idx%batch_size
-            print(" rs_time_idx after mod: ",rs_time_idx)
+            #print(" rs_time_idx after mod: ",rs_time_idx)
             #####################################
         
         if switch and switch_count<2:
@@ -310,7 +448,7 @@ def get_rttov_outputs(valid_indices, rttovgb_outfile=\
     file.close()
     print("Finished reading RTTOV-gb output from: ", rttovgb_outfile)
     return tbs, trans, trans_by_lev, jacs_by_lev
-   
+'''
 ############################################################################## 
 
 def add_rttov_variables_to_ds(
@@ -407,11 +545,10 @@ def derive_TBs4RTTOV_gb(ds, args, batch_size=batch_size):
         run_rttov_gb(outfile, valid_indices, args)       
 
         # 3rd Extract RTTOV-gb TBs:
-        tbs, trans, trans_by_lev, jacs_by_lev = get_rttov_outputs(valid_indices,\
-            batch_size=len(batch),\
-            rttovgb_outfile=\
-            "/home/aki/RTTOV-gb/rttov_test/test_example_k.1/output_example_k.dat.gfortran-openmp",\
-            n_elev =n_elev)
+        tbs, trans, trans_by_lev, jacs_by_lev = get_rttov_outputs(valid_indices,
+            batch_size=len(batch), batch_start=batch[0],
+            rttovgb_outfile="/home/aki/RTTOV-gb/rttov_test/test_example_k.1/output_example_k.dat.gfortran-openmp",
+            n_elev=n_elev)
             
         # Smaller Jacobian files:
         #write_jacobians_and_level_transmissions_to_file(trans_by_lev,\
@@ -438,6 +575,21 @@ def derive_TBs4RTTOV_gb(ds, args, batch_size=batch_size):
 
 if __name__=="__main__":
     args = parse_arguments()
+    print(f"RTTOV-gb processing: sky = {args.sky}  ->  {args.output}")
+    ds = xr.open_dataset(args.input)
+
+    # 1 Derive TBs for all elevations  for RTTOV-gb
+    ds_new = derive_TBs4RTTOV_gb(ds, args)
+    ds_new.attrs["rttov_gb_sky"] = args.sky
+    ds_new.attrs["rttov_gb_sky_note"] = ("clear: Level_Liquid set to 0 in RTTOV-gb input"
+                                         if args.sky == "clear" else "cloudy: Level_Liquid used")
+
+    # 2 Print dataset to NetCDF
+    ds_new.to_netcdf(args.output, format="NETCDF4_CLASSIC")
+
+'''
+if __name__=="__main__":
+    args = parse_arguments()
     ds = xr.open_dataset(args.input)
     
     # 1 Derive TBs for all elevations  for RTTOV-gb
@@ -445,7 +597,7 @@ if __name__=="__main__":
 
     # 2 Print dataset to NetCDF
     ds_new.to_netcdf(args.output, format="NETCDF4_CLASSIC")
-        
+'''        
 
         
 

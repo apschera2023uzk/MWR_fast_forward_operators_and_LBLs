@@ -18,6 +18,8 @@ import xarray as xr
 import pandas as pd
 from datetime import datetime, timezone
 from scipy.interpolate import interp1d
+import re
+import warnings
 
 sys.path.append('/home/aki/pyrtlib')
 from pyrtlib.climatology import AtmosphericProfiles as atmp
@@ -28,6 +30,8 @@ from derive_cloud_water import derive_cloud_features
 # Parameters (unchanged physics/geometry defaults)
 ##############################################################################
 
+QF_EXCLUDE = ["rain_detected", "sun_moon_in_beam", "receiver_sanity_failed",
+              "missing_tb", "tb_below_threshold", "tb_above_threshold"]
 elevations = np.array([90., 30, 19.2, 15., 14.4, 11.4, 10., 8.4, 6.6, 5.4, 5., 4.8, 4.2])
 azimuths   = np.arange(0., 355.1, 5.)
 n_levels_default   = 180
@@ -324,13 +328,59 @@ def add_clim2profiles(p_array, t_array, ppmv_array, m_array, z_array, rh, min_p)
 # Generic MWR reading — auto-detects file naming convention in mwr_dir
 ##############################################################################
 
+def flag_bits(da):
+    """{flag name: bit mask} from CF flag_masks/flag_meanings or an ACTRIS 'Bit n: name' text (1-based)."""
+    a = da.attrs
+    if "flag_masks" in a and "flag_meanings" in a:
+        return dict(zip(str(a["flag_meanings"]).split(), np.atleast_1d(a["flag_masks"]).astype(int)))
+    txt = " ".join(str(v) for v in a.values())
+    return {name: 1 << (int(n) - 1) for n, name in re.findall(r"Bit\s*(\d+)\s*:\s*([A-Za-z0-9_]+)", txt)}
+
+def masked_tb(ds, qf_exclude=QF_EXCLUDE, use_obstacle=True):
+    """TBs with flagged values set to NaN (same shape as ds['tb']) + boolean mask of excluded values."""
+    tb_da = ds["tb"]
+    tb = tb_da.values.astype(float).copy()
+    bad = np.zeros(tb.shape, bool)
+
+    for fv in ("quality_flag", "flag"):                       # ACTRIS (time, freq) or HDCP2 (time)
+        if fv not in ds:
+            continue
+        q = ds[fv]
+        qi = q.fillna(0).values.astype(np.int64)              # HDCP2: _FillValue 0 = not flagged
+        if qf_exclude is None:
+            hit = qi != 0
+        else:
+            defs = flag_bits(q)
+            missing = [n for n in qf_exclude if n not in defs]
+            if missing and fv == "quality_flag":
+                print(f"  WARNING: flag names not in file: {missing}; available: {list(defs)}")
+            mask = 0
+            for n in qf_exclude:
+                mask |= int(defs.get(n, 0))
+            if fv == "flag":                                  # HDCP2 names differ: always exclude rain
+                mask |= sum(int(m) for n, m in defs.items() if "rain" in n.lower())
+            hit = (qi & mask) != 0
+        # broadcast the flag to the shape of tb (time first)
+        while hit.ndim < tb.ndim:
+            hit = hit[..., None]
+        bad |= np.broadcast_to(hit, tb.shape)
+
+    if use_obstacle and "obstacle_flag" in ds:                # only in the _qc files
+        obs = ds["obstacle_flag"].values != 0
+        bad |= np.broadcast_to(obs.reshape(obs.shape + (1,) * (tb.ndim - 1)), tb.shape)
+
+    tb[bad] = np.nan
+    return tb, bad
+
+##############################################################################
+
 def nearest_ele4elevation_mean(ele_values, azi_values, ele_times, target_elevation,
                                target_azi, datetime_np,
                                min_time_diff_thres=min_time_diff_thres,
                                max_elev_azi_diff=max_elev_azi_diff):
     match_mask = (abs(ele_values - target_elevation) < max_elev_azi_diff)
     match_mask2 = ([True]*len(ele_values) if target_azi == "ANY"
-                   else (abs(azi_values - target_azi) < max_elev_azi_diff))
+                   else np.abs((azi_values - target_azi + 180) % 360 - 180) < max_elev_azi_diff)
     final_mask = match_mask & match_mask2
     if not final_mask.any():
         return None
@@ -411,10 +461,78 @@ def get_tbs_from_mwr_dir(mwr_dir, datestring, datetime_np,
     """
     tbs = np.full((len(elevations), len(azimuths), 14), np.nan)
     lat, lon, qual_flag = np.nan, np.nan, 0.
+    std_710 = 0.
+
+    # all_files = glob.glob(os.path.join(mwr_dir, "**", "*.nc"), recursive=True)
+    # files = [f for f in all_files if datestring in os.path.basename(f)]
 
     all_files = glob.glob(os.path.join(mwr_dir, "**", "*.nc"), recursive=True)
     files = [f for f in all_files if datestring in os.path.basename(f)]
+    qc_files = [f for f in files if "_qc" in os.path.basename(f)]
+    if qc_files:                                           # prefer QC files (obstacle flag, tilt-corrected)
+        files = qc_files
 
+    for file in files:
+        fname = os.path.basename(file)
+
+        if "BL" in fname and "l1" in fname:
+            ds_bl = xr.open_dataset(file)
+            tb_m, bad = masked_tb(ds_bl)
+            for i, elevation in enumerate(elevations):
+                ele_index = derive_elevation_index(ds_bl, elevation)
+                if ele_index is None:
+                    continue
+                idx_list = time_indices_list4BL(ds_bl, datetime_np)
+                if idx_list:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        tbs[i, 0, :] = np.nanmean(tb_m[idx_list, ele_index, :], axis=0)
+                    qual_flag = float(bad[idx_list, ele_index, :].mean())
+
+        elif "1C01" in fname:
+            ds_c1 = xr.open_dataset(file)
+            if "obstacle_flag" not in ds_c1:
+                print(f"  WARNING: {fname} has no obstacle_flag – not a QC file, obstacles are NOT excluded")
+            tb_m, bad = masked_tb(ds_c1)
+            ele_all = ds_c1["elevation_angle"].values
+            low = np.abs(ele_all - 5.0) < 0.1
+            print(f"  {fname}: excluded {100 * bad.any(axis=1).mean():.1f} % of all samples, "
+                  f"{100 * bad[low].any(axis=1).mean() if low.any() else np.nan:.1f} % at 5°")
+            std_710 = derive_std710(ds_c1, datetime_np)
+            for i, elevation in enumerate(elevations):
+                for j, azi in enumerate(azimuths):
+                    idx_list = nearest_ele4elevation_mean(
+                        ele_all, ds_c1["azimuth_angle"].values,
+                        ds_c1["time"].values, elevation, azi, datetime_np)
+                    if idx_list is not None and len(idx_list) > 0:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", RuntimeWarning)
+                            tbs[i, j, :] = np.nanmean(tb_m[idx_list, :], axis=0)
+                        qual_flag = float(bad[idx_list, :].mean())     # fraction of excluded values
+            if "latitude" in ds_c1.data_vars:
+                lat, lon = ds_c1["latitude"].values[0], ds_c1["longitude"].values[0]
+            elif "lat" in ds_c1.data_vars:
+                lat, lon = ds_c1["lat"].values, ds_c1["lon"].values
+
+        elif all(v in xr.open_dataset(file).data_vars for v in ["ele", "azi", "tb"]):
+            ds_mwr = xr.open_dataset(file)
+            tb_m, bad = masked_tb(ds_mwr)
+            std_710 = derive_std710(ds_mwr, datetime_np)
+            for i, elevation in enumerate(elevations):
+                for j, azi in enumerate(azimuths):
+                    idx_list = nearest_ele4elevation_mean(
+                        ds_mwr["ele"].values, ds_mwr["azi"].values,
+                        ds_mwr["time"].values, elevation, azi, datetime_np)
+                    if idx_list is not None and len(idx_list) > 0:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", RuntimeWarning)
+                            tbs[i, j, :] = np.nanmean(tb_m[idx_list, :], axis=0)
+                        qual_flag = float(bad[idx_list, :].mean())
+            if "latitude" in ds_mwr.data_vars:
+                lat, lon = ds_mwr["latitude"].values[0], ds_mwr["longitude"].values[0]
+            elif "lat" in ds_mwr.data_vars:
+                lat, lon = ds_mwr["lat"].values, ds_mwr["lon"].values
+    '''
     for file in files:
         fname = os.path.basename(file)
 
@@ -430,6 +548,7 @@ def get_tbs_from_mwr_dir(mwr_dir, datestring, datetime_np,
                         tbs[i, 0, ch] = np.nanmean(ds_bl["tb"].values[idx_list, ele_index, ch])
                     qual_flag = np.nanmean(ds_bl["flag"].values[idx_list])
 
+        
         elif "1C01" in fname:
             ds_c1 = xr.open_dataset(file)
             std_710 = derive_std710(ds_c1, datetime_np)
@@ -446,7 +565,7 @@ def get_tbs_from_mwr_dir(mwr_dir, datestring, datetime_np,
                 lat, lon = ds_c1["latitude"].values[0], ds_c1["longitude"].values[0]
             elif "lat" in ds_c1.data_vars:
                 lat, lon = ds_c1["lat"].values, ds_c1["lon"].values
-
+        
         elif all(v in xr.open_dataset(file).data_vars for v in ["ele", "azi", "tb"]):
             ds_mwr = xr.open_dataset(file)
             std_710 = derive_std710(ds_mwr, datetime_np)
@@ -465,6 +584,7 @@ def get_tbs_from_mwr_dir(mwr_dir, datestring, datetime_np,
             elif "lat" in ds_mwr.data_vars:
                 lat, lon = ds_mwr["lat"].values, ds_mwr["lon"].values
 
+            '''
     return tbs, lat, lon, qual_flag, std_710
 
 ##############################################################################
